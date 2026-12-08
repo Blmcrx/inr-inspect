@@ -70,9 +70,28 @@ const Drive = {
       document.head.appendChild(s);
     });
   },
+  redirectUri() { return location.origin + location.pathname.replace(/index\.html$/, ''); },
   async connect(interactive = true) {
     const cid = (S.settings.clientId || '').trim();
     if (!cid) throw new Error('Renseignez le Client ID Google dans Réglages.');
+    if (!interactive) throw new Error('Connexion Google nécessaire');
+    const st = uid(); sessionStorage.setItem('oauthState', st);
+    location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({ client_id: cid, redirect_uri: this.redirectUri(), response_type: 'token', scope: 'https://www.googleapis.com/auth/drive.file', include_granted_scopes: 'true', state: st, prompt: 'select_account' });
+    return new Promise(() => { });
+  },
+  async restore() {
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get('access_token')) {
+      this.token = h.get('access_token'); this.exp = Date.now() + (+h.get('expires_in') || 3600) * 1000;
+      await DB.set('tok', { t: this.token, exp: this.exp });
+      history.replaceState(null, '', location.pathname); return true;
+    }
+    if (h.get('error')) { history.replaceState(null, '', location.pathname); toast('Google : ' + h.get('error'), 4500); }
+    const k = await DB.get('tok'); if (k && Date.now() < k.exp - 60000) { this.token = k.t; this.exp = k.exp; }
+    return false;
+  },
+  async connectPopup() {
+    const cid = (S.settings.clientId || '').trim();
     await this.loadGis();
     return new Promise((res, rej) => {
       const tc = google.accounts.oauth2.initTokenClient({
@@ -87,11 +106,11 @@ const Drive = {
       tc.requestAccessToken({ prompt: interactive ? '' : 'none' });
     });
   },
-  async ensure() { if (!this.ready) await this.connect(true); },
+  async ensure() { if (!this.ready) { toast('Connexion à Google…'); await this.connect(true); } },
   async api(path, opt = {}) {
     await this.ensure();
     const r = await fetch('https://www.googleapis.com' + path, Object.assign({}, opt, { headers: Object.assign({ Authorization: 'Bearer ' + this.token }, opt.headers || {}) }));
-    if (r.status === 401) { this.token = null; throw new Error('Session Google expirée, relancez la synchro.'); }
+    if (r.status === 401) { this.token = null; DB.set('tok', null); throw new Error('Session Google expirée, relancez la synchro.'); }
     if (!r.ok) throw new Error('Drive ' + r.status + ' : ' + (await r.text()).slice(0, 160));
     return r;
   },
@@ -173,12 +192,27 @@ const Sync = {
     await DB.set('plan', S.plan); await DB.set('planName', S.planName);
     return true;
   },
+  async pushTemplates() {
+    if (!T || (await DB.get('tplPushed'))) return;
+    const old = await Drive.list("properties has { key='kind' and value='templates' }");
+    const blob = new Blob([JSON.stringify(T)], { type: 'application/json' });
+    await Drive.upload(old[0] ? { name: 'INR_templates.json' } : { name: 'INR_templates.json', parents: [await Drive.getFolder()], properties: { kind: 'templates' } }, blob, 'application/json', old[0] && old[0].id);
+    await DB.set('tplPushed', true);
+  },
+  async pullTemplates() {
+    if (T) return;
+    const old = await Drive.list("properties has { key='kind' and value='templates' }");
+    if (!old[0]) return;
+    const j = JSON.parse(await (await Drive.download(old[0].id)).text());
+    if (j.report && j.checklists) { T = j; await DB.set('templates', j); toast('Modèles reçus depuis Drive ✓'); }
+  },
   async run(date, quiet) {
     if (this.busy) return; this.busy = true; $('syncBtn').textContent = '⟳ …';
     try {
       await Drive.ensure();
       await this.push();
       if (S.planXlsx) await this.pushPlan(); else await this.pullPlan();
+      if (T) await this.pushTemplates(); else await this.pullTemplates();
       const n = await this.pull(date || UI.curDate());
       if (!quiet) toast('Synchronisé' + (n ? ' – ' + n + ' inspection(s) reçue(s)' : ''));
       UI.refresh();
@@ -300,9 +334,11 @@ const UI = {
     S.cur.row = row || (S.cur.ot && planRows(S.cur.date).find(r => r.ot === S.cur.ot)) || null;
     S.cur.photoChanged = !entry;
     const r = S.cur.row;
-    $('cEquip').classList.toggle('hide', !r); $('cTagBox').classList.toggle('hide', !!r);
+    $('cTagBox').classList.remove('hide');
+    $('cEquip').classList.toggle('hide', !r);
     if (r) $('cEquip').innerHTML = '<div class="t1" style="font-weight:700;color:var(--navy)">' + esc(r.tag) + '</div><div class="muted">' + esc(r.desig) + ' · OT ' + esc(r.ot) + '</div>';
-    $('cTag').value = S.cur.tagInput || '';
+    $('cTag').value = r ? '' : (S.cur.tagInput || '');
+    $('cPlanSel').innerHTML = '<option value="">— choisir —</option>' + planRows(S.cur.date).map(x => '<option value="' + esc(x.ot) + '"' + (x.ot === S.cur.ot ? ' selected' : '') + '>' + esc(x.tag) + ' · ' + esc(x.desig) + '</option>').join('');
     $('tagList').innerHTML = planRows(S.cur.date).map(x => '<option value="' + esc(x.tag) + '">').join('');
     $('cObs').value = S.cur.obs || '';
     this.setNok(!!S.cur.nok);
@@ -317,7 +353,10 @@ const UI = {
   async saveCap() {
     const c = S.cur;
     if (!Crop.img) return toast('Prenez une photo.');
-    if (!c.row) { c.tagInput = $('cTag').value.trim(); if (!c.tagInput) return toast('Saisissez le tag.'); const m = G.matchTag(c.tagInput, planRows(c.date)); c.ot = m && m.sure ? m.row.ot : ''; }
+    const selOt = $('cPlanSel').value, freeTag = $('cTag').value.trim();
+    if (selOt) { const pr = planRows(c.date).find(x => x.ot === selOt); c.ot = selOt; c.tagInput = pr ? pr.tag : c.tagInput; }
+    else if (freeTag) { c.tagInput = freeTag; const m = G.matchTag(freeTag, planRows(c.date)); c.ot = m && m.sure ? m.row.ot : ''; }
+    else if (!c.row) return toast("Choisissez l'équipement ou saisissez le tag.");
     c.obs = c.nok ? $('cObs').value.trim() : '';
     if (c.nok && !c.obs) return toast("Décrivez l'anomalie.");
     c.photo = await Crop.export();
@@ -345,65 +384,77 @@ const UI = {
       let r = e.ot ? rows.find(x => x.ot === e.ot) : null, sure = !!r;
       if (!r) { const m = G.matchTag(e.tagInput, rows); if (m) { r = m.row; sure = m.sure; } }
       const desig = r ? r.desig : '';
-      return { e, ot: r ? r.ot : '', sure, include: !!r && sure, type: r ? G.checklistType(r.desig, r.tag) : '', obs: e.obs || '', nok: !!e.nok };
+      const ti = String(e.tagInput || '').toUpperCase().replace(/\s+/g, ' ').trim();
+      const lm = ti.match(/^(10\d[A-Z])\s*(.*)$/) || ti.match(/^([UED])\s*(.*)$/);
+      const ligne = lm ? (lm[1].length === 1 ? '101' + lm[1] : lm[1]) : '101U';
+      const core = lm ? lm[2] : ti;
+      return { e, ot: r ? r.ot : '', sure, include: !!r && sure, extra: false, xDesig: '', xTag: ligne + ' ' + core.replace(/\//g, '_'), xLigne: ligne, type: r ? G.checklistType(r.desig, r.tag) : '', obs: e.obs || '', nok: !!e.nok };
     });
     // doublons : un seul par OT
     const seen = new Set(); this.rev.forEach(v => { if (v.ot && seen.has(v.ot)) v.include = false; if (v.ot) seen.add(v.ot); });
     this.drawRev(rows);
   },
   drawRev(rows) {
-    const opts = ot => '<option value="">— Exclure du rapport —</option>' + rows.map(r => '<option value="' + esc(r.ot) + '"' + (r.ot === ot ? ' selected' : '') + '>' + esc(r.tag) + ' · ' + esc(r.desig) + '</option>').join('');
+    const opts = (ot, ex) => '<option value="">— Exclure du rapport —</option><option value="__extra"' + (ex ? ' selected' : '') + '>➕ Hors plan : rapport Word seulement</option>' + rows.map(r => '<option value="' + esc(r.ot) + '"' + (r.ot === ot ? ' selected' : '') + '>' + esc(r.tag) + ' · ' + esc(r.desig) + '</option>').join('');
     const typeOpts = t => G.CL_TYPES.map(x => '<option' + (x === t ? ' selected' : '') + '>' + x + '</option>').join('');
-    $('rBody').innerHTML = this.rev.map((v, i) => '<tr class="' + (!v.ot ? 'excl' : (!v.sure ? 'warn' : '')) + '" data-i="' + i + '">' +
+    $('rBody').innerHTML = this.rev.map((v, i) => '<tr class="' + (v.extra ? '' : (!v.ot ? 'excl' : (!v.sure ? 'warn' : ''))) + '" data-i="' + i + '">' +
       '<td><img src="' + (v.e.photo ? this.thumb(v.e.photo) : '') + '"></td>' +
       '<td>' + esc(v.e.tagInput || '') + (!v.ot ? '<br><span class="chip nok">hors plan</span>' : (!v.sure ? '<br><span class="chip todo">à vérifier</span>' : '')) + '</td>' +
-      '<td><select class="sOt">' + opts(v.include ? v.ot : '') + '</select>' + (!v.include && v.ot ? '<div class="muted">Suggestion : ' + esc((rows.find(r => r.ot === v.ot) || {}).tag || '') + '</div>' : '') + '</td>' +
+      '<td><select class="sOt">' + opts(v.include ? v.ot : '', v.extra) + '</select>' + (!v.include && !v.extra && v.ot ? '<div class="muted">Suggestion : ' + esc((rows.find(r => r.ot === v.ot) || {}).tag || '') + '</div>' : '') +
+      (v.extra ? '<input class="xD" placeholder="Désignation" value="' + esc(v.xDesig) + '" style="margin-top:4px"><input class="xT" placeholder="Tag (ex : 101U LIT209)" value="' + esc(v.xTag) + '" style="margin-top:4px"><input class="xL" placeholder="Ligne" value="' + esc(v.xLigne) + '" style="margin-top:4px">' : '') + '</td>' +
       '<td class="hm"><select class="sTy">' + typeOpts(v.type) + '</select></td>' +
       '<td><label class="muted"><input type="checkbox" class="sNok" style="width:auto"' + (v.nok ? ' checked' : '') + '> Anomalie</label><input class="sObs" value="' + esc(v.obs) + '" placeholder="Etat normal"></td></tr>').join('') ||
       '<tr><td colspan="5" class="muted">Aucune inspection pour ce jour. Faites ⟳ Récupérer depuis Drive.</td></tr>';
     $('rBody').querySelectorAll('tr[data-i]').forEach(tr => {
       const v = this.rev[+tr.dataset.i];
-      tr.querySelector('.sOt').onchange = ev => { v.ot = ev.target.value; v.include = !!v.ot; v.sure = true; const r = rows.find(x => x.ot === v.ot); if (r) v.type = G.checklistType(r.desig, r.tag); this.drawRev(rows); };
+      tr.querySelector('.sOt').onchange = ev => { const val = ev.target.value; v.extra = val === '__extra'; v.ot = v.extra ? '' : val; v.include = !!v.ot; v.sure = true; const r = rows.find(x => x.ot === v.ot); if (r) v.type = G.checklistType(r.desig, r.tag); this.drawRev(rows); };
+      const xd = tr.querySelector('.xD'); if (xd) { xd.oninput = ev => { v.xDesig = ev.target.value; }; tr.querySelector('.xT').oninput = ev => { v.xTag = ev.target.value; }; tr.querySelector('.xL').oninput = ev => { v.xLigne = ev.target.value; }; }
       tr.querySelector('.sTy').onchange = ev => { v.type = ev.target.value; };
       tr.querySelector('.sObs').oninput = ev => { v.obs = ev.target.value; };
       tr.querySelector('.sNok').onchange = ev => { v.nok = ev.target.checked; };
     });
     const used = new Set(this.rev.filter(v => v.include).map(v => v.ot));
     const miss = rows.filter(r => !used.has(r.ot));
-    $('rMissing').textContent = miss.length ? 'Non réalisés (restent « Planifié ») : ' + miss.map(r => r.tag).join(', ') : (rows.length ? 'Tous les OT du jour sont couverts ✓' : '');
+    $('rMissing').textContent = miss.length ? 'Sans photo : ' + miss.map(r => r.tag).join(', ') + ($('rOptBlank').checked ? ' → ajoutés avec cadre photo vide.' : ' → restent « Planifié ».') : (rows.length ? 'Tous les OT du jour sont couverts ✓' : '');
   },
   async generate() {
     const date = $('rDate').value, dateFr = fr(date), rows = planRows(date);
     if (!T) return toast('Importez d\'abord INR_templates.json dans Réglages.', 4500);
-    const sel = this.rev.filter(v => v.include && v.ot);
-    if (!sel.length) return toast('Aucune inspection retenue.');
+    const sel = this.rev.filter(v => (v.include && v.ot) || v.extra);
+    const blanks = $('rOptBlank').checked ? rows.filter(r => !sel.some(v => v.ot === r.ot)) : [];
+    if (!sel.length && !blanks.length) return toast('Aucune inspection retenue.');
+    if (sel.some(v => v.extra && (!v.xTag.trim() || !v.xDesig.trim()))) return toast('Complétez désignation et tag des équipements hors plan.', 4000);
     const insp = S.settings.insp || 'BELAMRI Abderrahim';
     $('rGen').disabled = true; $('rOut').textContent = 'Génération…';
     try {
       const items = [];
       for (const v of sel) {
+        if (v.extra) { items.push({ r: null, v, desig: v.xDesig.trim().toUpperCase(), tag: v.xTag.trim().toUpperCase(), ligne: v.xLigne.trim().toUpperCase(), obs: v.nok ? v.obs : '', nok: v.nok && !!v.obs.trim(), jpeg: await v.e.photo.arrayBuffer() }); continue; }
         const r = rows.find(x => x.ot === v.ot);
         items.push({ r, v, desig: r.desig, tag: r.tag, ligne: r.ligne, obs: v.nok ? v.obs : '', nok: v.nok && !!v.obs.trim(), jpeg: await v.e.photo.arrayBuffer() });
       }
-      const tag = dateFr.replace(/\//g, '-'); const out = [];
+      if (blanks.length) { const bj = await blankJpeg(); for (const r of blanks) items.push({ r, v: { type: G.checklistType(r.desig, r.tag) }, desig: r.desig, tag: r.tag, ligne: r.ligne, obs: '', nok: false, jpeg: bj, blank: true }); }
+      const planItems = items.filter(it => it.r);
+      const tag = dateFr.replace(/\//g, '-'); const out = []; Files.reset();
       if ($('rOptRP').checked) { const b = await G.buildReport(T, JSZip, dateFr, items); save(b, 'Rapport_journalier_INR_' + tag + '.docx'); out.push('Rapport'); }
       if ($('rOptXL').checked) {
         if (!S.planXlsx) toast('Fichier Excel du plan absent sur cet appareil : plan non mis à jour.', 4500);
         else {
-          const b = await G.updatePlan(JSZip, S.planXlsx, items.map(it => ({ row: it.r.row, dayCol: it.r.dayCol, obs: it.obs, nok: it.nok })));
+          const b = await G.updatePlan(JSZip, S.planXlsx, planItems.map(it => ({ row: it.r.row, dayCol: it.r.dayCol, obs: it.obs, nok: it.nok })));
           S.planXlsx = await b.arrayBuffer(); await DB.set('planXlsx', S.planXlsx);
           save(b, S.planName || 'Plan_de_charge.xlsx'); out.push('Plan de charge');
         }
       }
       if ($('rOptCL').checked) {
         const z = new JSZip();
-        for (const it of items) {
+        for (const it of planItems) {
           const c = await G.buildChecklist(T, JSZip, { type: it.v.type, tag: it.tag, ot: it.r.ot, insp, dateFr, obs: it.obs, nok: it.nok });
           z.file('CL_' + it.tag.replace(/[^\w-]+/g, '_') + '_' + tag + '.docx', c.data);
         }
-        save(await z.generateAsync({ type: 'blob' }), 'Check-lists_INR_' + tag + '.zip'); out.push(items.length + ' check-lists');
+        save(await z.generateAsync({ type: 'blob' }), 'Check-lists_INR_' + tag + '.zip'); out.push(planItems.length + ' check-lists');
       }
-      $('rOut').textContent = '✓ ' + out.join(' · ') + ' (' + items.length + ' équipements)';
+      $('rOut').textContent = '✓ ' + out.join(' · ') + ' (' + items.length + ' équipements dont ' + blanks.length + ' sans photo)';
+      Files.render();
     } catch (e) { console.error(e); $('rOut').textContent = 'Erreur : ' + e.message; }
     finally { $('rGen').disabled = false; }
   },
@@ -435,7 +486,26 @@ const UI = {
   }
 };
 
-function save(blob, name) {
+async function blankJpeg() {
+  const c = document.createElement('canvas'); c.width = OUT_W; c.height = OUT_H; const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, OUT_W, OUT_H); x.strokeStyle = '#D0D3DA'; x.lineWidth = 6; x.strokeRect(3, 3, OUT_W - 6, OUT_H - 6);
+  const b = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92)); return b.arrayBuffer();
+}
+const Files = {
+  list: [],
+  reset() { this.list = []; $('rFiles').innerHTML = ''; },
+  add(blob, name) { this.list.push(new File([blob], name, { type: blob.type || 'application/octet-stream' })); },
+  render() {
+    const canShare = navigator.canShare && navigator.canShare({ files: this.list });
+    $('rFiles').innerHTML = (canShare ? '<button class="btn" id="fShare">📤 Partager les fichiers (WhatsApp, Mail, Fichiers…)</button>' : '') +
+      this.list.map((f, i) => '<button class="btn sec" data-f="' + i + '">⬇ ' + esc(f.name) + '</button>').join('');
+    $('rFiles').querySelectorAll('[data-f]').forEach(b => b.onclick = () => download(this.list[+b.dataset.f], this.list[+b.dataset.f].name));
+    const s = $('fShare'); if (s) s.onclick = () => navigator.share({ files: this.list, title: 'Rapport INR' }).catch(() => { });
+  }
+};
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function save(blob, name) { Files.add(blob, name); if (!isIOS) download(blob, name); }
+function download(blob, name) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
 }
@@ -451,6 +521,18 @@ function save(blob, name) {
   document.querySelectorAll('nav button').forEach(b => b.onclick = () => UI.go(b.dataset.v));
   $('tDate').onchange = () => UI.refresh(); $('rDate').onchange = () => UI.refresh();
   $('tFree').onclick = () => UI.openCap(null, null);
+  $('tMulti').onchange = async ev => {
+    const files = [...ev.target.files]; ev.target.value = ''; if (!files.length) return;
+    const date = $('tDate').value; let n = 0; toast('Import de ' + files.length + ' photo(s)…', 8000);
+    for (const f of files) {
+      try {
+        await Crop.load(f); const photo = await Crop.export(); Crop.hide();
+        await DB.put({ id: uid(), date, ot: '', tagInput: '', obs: '', nok: false, createdAt: Date.now() + n, photo, dirty: true });
+        n++;
+      } catch (e) { console.warn(e); }
+    }
+    toast(n + ' photo(s) importée(s) : touchez chacune pour choisir l\'équipement et l\'observation.', 4500); UI.refresh();
+  };
   $('cClose').onclick = () => UI.closeCap(); $('cSave').onclick = () => UI.saveCap(); $('cDel').onclick = () => UI.delCap();
   $('cOK').onclick = () => UI.setNok(false); $('cNOK').onclick = () => UI.setNok(true);
   const pick = ev => { const f = ev.target.files[0]; ev.target.value = ''; if (f) { S.cur.photoChanged = true; Crop.load(f).catch(e => toast('Photo illisible : ' + e.message)); } };
@@ -460,10 +542,11 @@ function save(blob, name) {
   $('rPull').onclick = () => Sync.run($('rDate').value);
   $('rGen').onclick = () => UI.generate();
   $('sPlanFile').onchange = ev => { const f = ev.target.files[0]; ev.target.value = ''; if (f) UI.importPlan(f); };
-  $('sTplFile').onchange = async ev => { const f = ev.target.files[0]; ev.target.value = ''; if (!f) return; try { const j = JSON.parse(await f.text()); if (!j.report || !j.checklists) throw new Error('fichier invalide'); T = j; await DB.set('templates', j); toast('Modèles importés'); UI.refresh(); } catch (e) { toast('Import impossible : ' + e.message, 4500); } };
+  $('sTplFile').onchange = async ev => { const f = ev.target.files[0]; ev.target.value = ''; if (!f) return; try { const j = JSON.parse(await f.text()); if (!j.report || !j.checklists) throw new Error('fichier invalide'); T = j; await DB.set('templates', j); await DB.set('tplPushed', false); toast('Modèles importés'); UI.refresh(); } catch (e) { toast('Import impossible : ' + e.message, 4500); } };
   $('sPlanDl').onclick = () => S.planXlsx && save(new Blob([S.planXlsx], { type: G.XLSX_MIME }), S.planName || 'Plan_de_charge.xlsx');
   $('sSave').onclick = async () => { S.settings.clientId = $('sClient').value.trim(); S.settings.insp = $('sInsp').value.trim(); S.settings.anom = $('sAnom').value; await DB.set('settings', S.settings); toast('Enregistré'); };
-  $('sConnect').onclick = async () => { S.settings.clientId = $('sClient').value.trim(); await DB.set('settings', S.settings); try { await Drive.connect(true); toast('Google Drive connecté'); Sync.run(UI.curDate()); } catch (e) { toast(e.message, 4500); } };
+  $('sConnect').onclick = async () => { S.settings.clientId = $('sClient').value.trim(); await DB.set('settings', S.settings); try { await Drive.connect(true); } catch (e) { toast(e.message, 4500); } };
+  $('rOptBlank').onchange = () => UI.refresh();
   $('sPurge').onclick = async () => {
     const lim = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10); let n = 0;
     for (const e of await DB.all()) if (e.date < lim && !e.dirty && e.driveId) { await DB.del(e.id); n++; }
@@ -472,5 +555,7 @@ function save(blob, name) {
   window.addEventListener('online', () => Drive.ready && Sync.run(UI.curDate(), true));
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+  const back = await Drive.restore();
   UI.go('terrain'); UI.netDot();
+  if (back) { toast('Google Drive connecté ✓'); Sync.run(UI.curDate()); }
 })();

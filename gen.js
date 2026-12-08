@@ -210,13 +210,41 @@
     while ((m = reC.exec(sx))) {
       if (/t="s"/.test(m[3]) && m[4]) { const v = (m[4].match(/<v>(\d+)<\/v>/) || [])[1]; if (v != null && ss[+v] === 'Réalisé') { styleRealise = (m[3].match(/s="(\d+)"/) || [])[1]; break; } }
     }
+    // style "Réalisé" absent : on le crée (copie du style du jour + remplissage du modèle OCP)
+    let stylesXml = z.file('xl/styles.xml') ? await z.file('xl/styles.xml').async('string') : null;
+    function ensureRealiseStyle(baseS) {
+      if (styleRealise != null || !stylesXml || baseS == null) return styleRealise;
+      const fillsM = stylesXml.match(/<fills count="(\d+)">([\s\S]*?)<\/fills>/);
+      const xfsM = stylesXml.match(/<cellXfs count="(\d+)">([\s\S]*?)<\/cellXfs>/);
+      if (!fillsM || !xfsM) return null;
+      const xfs = xfsM[2].match(/<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g) || [];
+      const base = xfs[+baseS]; if (!base) return null;
+      const fillId = +fillsM[1];
+      const newFill = '<fill><patternFill patternType="solid"><fgColor theme="6" tint="0.59999389629810485"/><bgColor indexed="64"/></patternFill></fill>';
+      stylesXml = stylesXml.replace(fillsM[0], '<fills count="' + (fillId + 1) + '">' + fillsM[2] + newFill + '</fills>');
+      let nx = base.replace(/fillId="\d+"/, 'fillId="' + fillId + '"');
+      if (!/applyFill=/.test(nx)) nx = nx.replace('<xf ', '<xf applyFill="1" ');
+      const xfId = +xfsM[1];
+      const xfsM2 = stylesXml.match(/<cellXfs count="(\d+)">([\s\S]*?)<\/cellXfs>/);
+      stylesXml = stylesXml.replace(xfsM2[0], '<cellXfs count="' + (xfId + 1) + '">' + xfsM2[2] + nx + '</cellXfs>');
+      styleRealise = String(xfId);
+      return styleRealise;
+    }
+    // chaînes partagées : réutiliser / ajouter
+    let ssXml = z.file('xl/sharedStrings.xml') ? await z.file('xl/sharedStrings.xml').async('string') : null;
+    const ssAdded = [];
+    function ssIndex(v) {
+      let i = ss.indexOf(v);
+      if (i < 0) { ss.push(v); ssAdded.push(v); i = ss.length - 1; }
+      return i;
+    }
     const xmlT = v => '<is><t xml:space="preserve">' + esc(v) + '</t></is>';
     function setCell(rowXml, ref, val, forceStyle) {
       const re = new RegExp('<c r="' + ref + '"([^>]*?)(?:/>|>[\\s\\S]*?</c>)');
       const mm = rowXml.match(re);
       let attrs = mm ? mm[1].replace(/\s*t="[^"]*"/, '') : '';
       if (forceStyle != null) attrs = /s="/.test(attrs) ? attrs.replace(/s="\d+"/, 's="' + forceStyle + '"') : attrs + ' s="' + forceStyle + '"';
-      const cell = '<c r="' + ref + '"' + attrs + ' t="inlineStr">' + xmlT(val) + '</c>';
+      const cell = ssXml ? '<c r="' + ref + '"' + attrs + ' t="s"><v>' + ssIndex(val) + '</v></c>' : '<c r="' + ref + '"' + attrs + ' t="inlineStr">' + xmlT(val) + '</c>';
       if (mm) return rowXml.replace(re, cell);
       // insérer à la bonne position
       const col = ref.replace(/\d+/, ''), idx = colIdx(col);
@@ -234,10 +262,20 @@
       rx = setCell(rx, 'F' + u.row, 'Terminée');
       rx = setCell(rx, 'G' + u.row, (u.obs || '').trim() || 'Etat normal');
       rx = setCell(rx, 'H' + u.row, u.nok ? 'NOK' : 'OK');
-      if (u.dayCol) rx = setCell(rx, u.dayCol + u.row, 'Réalisé', styleRealise);
+      if (u.dayCol) {
+        const cur = rx.match(new RegExp('<c r="' + u.dayCol + u.row + '"[^>]*?s="(\\d+)"'));
+        rx = setCell(rx, u.dayCol + u.row, 'Réalisé', ensureRealiseStyle(cur ? cur[1] : null));
+      }
       sx = sx.replace(mr[0], rx);
     }
     z.file(path, sx);
+    if (stylesXml) z.file('xl/styles.xml', stylesXml);
+    if (ssXml && ssAdded.length) {
+      const add = ssAdded.map(v => '<si><t xml:space="preserve">' + esc(v) + '</t></si>').join('');
+      ssXml = ssXml.replace('</sst>', add + '</sst>')
+        .replace(/uniqueCount="\d+"/, 'uniqueCount="' + ss.length + '"');
+      z.file('xl/sharedStrings.xml', ssXml);
+    }
     if (z.file('xl/calcChain.xml')) { /* rien à recalculer ici */ }
     return z.generateAsync({ type: outType(), mimeType: XLSX_MIME, compression: 'DEFLATE' });
   }

@@ -96,7 +96,11 @@ tr.warn{background:#FFF8E8}tr.excl{opacity:.5}
       <button class="btn sec" onclick="UI.go('reglages')">Importer le plan</button>
     </div>
     <div class="list" id="tList"></div>
-    <button class="btn sec" style="width:100%" id="tFree">＋ Équipement par tag (hors liste)</button>
+    <div class="row">
+      <label class="btn green grow" style="text-align:center;padding:12px 14px;border-radius:10px;font-weight:600;cursor:pointer">🖼 Importer des photos (WhatsApp / galerie)
+        <input type="file" id="tMulti" accept="image/*" multiple hidden></label>
+    </div>
+    <button class="btn sec" style="width:100%;margin-top:8px" id="tFree">＋ Équipement par tag (hors liste)</button>
   </section>
 
   <!-- RAPPORT -->
@@ -125,6 +129,10 @@ tr.warn{background:#FFF8E8}tr.excl{opacity:.5}
         <label class="muted"><input type="checkbox" id="rOptXL" checked style="width:auto"> Plan de charge</label>
         <label class="muted"><input type="checkbox" id="rOptRP" checked style="width:auto"> Rapport</label>
       </div>
+      <div class="row" style="margin-top:6px">
+        <label class="muted"><input type="checkbox" id="rOptBlank" checked style="width:auto"> Ajouter les OT du jour sans photo (cadre photo vide, « Réalisé »)</label>
+      </div>
+      <div id="rFiles" class="row" style="margin-top:10px"></div>
       <p class="muted" id="rOut"></p>
     </div>
   </section>
@@ -180,7 +188,9 @@ tr.warn{background:#FFF8E8}tr.excl{opacity:.5}
   <div class="top"><h3 id="cTitle">Inspection</h3><button class="x" id="cClose">✕</button></div>
   <div class="card" id="cEquip"></div>
   <div class="card" id="cTagBox">
-    <label class="f" style="margin-top:0">Tag de l'équipement</label>
+    <label class="f" style="margin-top:0">Équipement du plan</label>
+    <select id="cPlanSel"></select>
+    <label class="f">ou tag (hors plan)</label>
     <input id="cTag" list="tagList" placeholder="ex : 101U PIT011" autocapitalize="characters">
     <datalist id="tagList"></datalist>
   </div>

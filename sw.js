@@ -1,4 +1,4 @@
-const V='inr-inspect-v1';
+const V='inr-inspect-v2';
 const SHELL=['./','index.html','app.js','gen.js','manifest.json','icon-192.png','icon-512.png',
  'jszip.min.js','xlsx.full.min.js'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()));});
