@@ -177,20 +177,23 @@ const Sync = {
     for (const e of local) if (e.driveId && !e.dirty && !ids.has(e.id)) await DB.del(e.id);
     return n;
   },
-  async pushPlan() {
-    if (!S.plan) return;
-    const old = await Drive.list("properties has { key='kind' and value='plan' }");
-    const blob = new Blob([JSON.stringify({ week: S.plan.week, rows: S.plan.rows, name: S.planName, at: Date.now() })], { type: 'application/json' });
-    await Drive.upload(old[0] ? { name: 'plan_de_charge.json' } : { name: 'plan_de_charge.json', parents: [await Drive.getFolder()], properties: { kind: 'plan' } }, blob, 'application/json', old[0] && old[0].id);
-  },
-  async pullPlan() {
-    const old = await Drive.list("properties has { key='kind' and value='plan' }");
-    if (!old[0]) return false;
-    const j = JSON.parse(await (await Drive.download(old[0].id)).text());
-    if (S.plan && S.plan.at && j.at && S.plan.at >= j.at) return false;
-    S.plan = { week: j.week, rows: j.rows, at: j.at }; S.planName = j.name || S.planName;
-    await DB.set('plan', S.plan); await DB.set('planName', S.planName);
-    return true;
+  async planRemote() { const l = await Drive.list("properties has { key='kind' and value='plan' }"); return l[0] || null; },
+  async syncPlan() {
+    const rem = await this.planRemote();
+    let remAt = 0, j = null;
+    if (rem) { j = JSON.parse(await (await Drive.download(rem.id)).text()); remAt = j.at || 0; }
+    const locAt = (S.plan && S.plan.at) || 0;
+    if (j && remAt > locAt) {
+      S.plan = { week: j.week, rows: j.rows, at: j.at }; S.planName = j.name || S.planName;
+      S.planXlsx = j.xlsx ? Uint8Array.from(atob(j.xlsx), c => c.charCodeAt(0)).buffer : S.planXlsx;
+      await DB.set('plan', S.plan); await DB.set('planName', S.planName); if (S.planXlsx) await DB.set('planXlsx', S.planXlsx);
+      toast('Plan de charge reçu depuis Drive ✓');
+    } else if (S.plan && locAt > remAt) {
+      let b64 = null;
+      if (S.planXlsx) { const u = new Uint8Array(S.planXlsx); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); b64 = btoa(s); }
+      const blob = new Blob([JSON.stringify({ week: S.plan.week, rows: S.plan.rows, name: S.planName, at: locAt, xlsx: b64 })], { type: 'application/json' });
+      await Drive.upload(rem ? { name: 'plan_de_charge.json' } : { name: 'plan_de_charge.json', parents: [await Drive.getFolder()], properties: { kind: 'plan' } }, blob, 'application/json', rem && rem.id);
+    }
   },
   async pushTemplates() {
     if (!T || (await DB.get('tplPushed'))) return;
@@ -211,7 +214,7 @@ const Sync = {
     try {
       await Drive.ensure();
       await this.push();
-      if (S.planXlsx) await this.pushPlan(); else await this.pullPlan();
+      await this.syncPlan();
       if (T) await this.pushTemplates(); else await this.pullTemplates();
       const n = await this.pull(date || UI.curDate());
       if (!quiet) toast('Synchronisé' + (n ? ' – ' + n + ' inspection(s) reçue(s)' : ''));
@@ -442,6 +445,8 @@ const UI = {
         else {
           const b = await G.updatePlan(JSZip, S.planXlsx, planItems.map(it => ({ row: it.r.row, dayCol: it.r.dayCol, obs: it.obs, nok: it.nok })));
           S.planXlsx = await b.arrayBuffer(); await DB.set('planXlsx', S.planXlsx);
+          S.plan.at = Date.now(); await DB.set('plan', S.plan);
+          if (Drive.ready) Sync.syncPlan().catch(() => { });
           save(b, S.planName || 'Plan_de_charge.xlsx'); out.push('Plan de charge');
         }
       }
@@ -481,7 +486,7 @@ const UI = {
       const t = todayISO(); const d = dates.includes(t) ? t : dates[0];
       $('tDate').value = $('rDate').value = d;
       this.refresh();
-      if (Drive.ready) Sync.pushPlan().catch(e => toast(e.message));
+      if (Drive.ready) Sync.syncPlan().catch(e => toast(e.message));
     } catch (e) { toast('Import impossible : ' + e.message, 4500); }
   }
 };
