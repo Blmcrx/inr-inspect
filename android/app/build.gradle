@@ -1,0 +1,30 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'ma.belamri.inrinspect'
+    compileSdk 34
+    defaultConfig {
+        applicationId "ma.belamri.inrinspect"
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+        manifestPlaceholders = [hostName: "blmcrx.github.io", defaultUrl: "https://blmcrx.github.io/inr-inspect/", launcherName: "INR Inspect"]
+    }
+    signingConfigs {
+        release {
+            storeFile file(System.getenv("KEYSTORE_PATH") ?: "release.jks")
+            storePassword System.getenv("KEYSTORE_PASS")
+            keyAlias "inr"
+            keyPassword System.getenv("KEYSTORE_PASS")
+        }
+    }
+    buildTypes {
+        release { minifyEnabled false; signingConfig signingConfigs.release }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+
+dependencies {
+    implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.5.0'
+}
